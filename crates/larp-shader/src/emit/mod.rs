@@ -101,6 +101,8 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+#[cfg(test)]
+mod mesh_emu_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
@@ -124,6 +126,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
+pub use shader::MESH_EMU_SPACE;
 pub use lower::{
     barycentrics_supported, bvh_fences_enabled, defer_pixel_discards, emulate_mesh, heap_first_lane, heap_nonuniform_programs,
     host_max_wave, host_uses_wave32, set_barycentrics_supported, set_emulate_mesh, set_host_amd, set_host_max_wave,
@@ -296,6 +299,27 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// A mesh program translated for a host without mesh shaders ([`emulate_mesh`]):
+    /// `dxil` is then a compute shader writing the geometry to an output buffer, drawn
+    /// by the pass-through vertex shader this holds. `None` for every other program.
+    pub mesh_emulation: Option<MeshEmulation>,
+}
+
+/// An emulated mesh program's pass-through vertex shader and the layout of its output
+/// (`lower::MeshEmuState`), from VIctory (victory-rx580). A group's bytes in the output:
+/// `max_primitives` packed index words, `max_vertices` vertices, `max_primitives`
+/// primitives; `group_stride_bytes` in all. Binds in [`MESH_EMU_SPACE`]: the compute
+/// shader `b0` (dword 1 the groups the output holds, dword 2 flags: bit 0 places groups
+/// by an atomic count in `u1`'s dword 1), `u0` the output and `u1` the count; the vertex
+/// shader `t0` the output. Draw: `3 * max_primitives` vertices an instance, one
+/// instance a group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshEmulation {
+    /// The pass-through vertex shader (`vs_6_6`), a DXIL container.
+    pub vs_dxil: Vec<u8>,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub group_stride_bytes: u32,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -410,6 +434,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        mesh_emulation: None,
         lds_meetings: [0; 2],
     })
 }
@@ -1233,6 +1258,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        mesh_emulation: l.mesh_emulation,
     };
     Ok((shader, wave_size))
 }

@@ -95,6 +95,12 @@ fn host_values(hash: &mut blake3::Hasher) {
     // And the widest waves the host runs: a host of 64-lane waves retries
     // with the 32-lane forms what does not translate for 64.
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
+    // And whether mesh programs are emulated (a host without mesh shaders) and the host
+    // has barycentrics: their translations differ by both.
+    hash.update(&[
+        u8::from(larp_shader::emit::emulate_mesh()),
+        u8::from(larp_shader::emit::barycentrics_supported()),
+    ]);
     // And the programs whose heap indices are marked non-uniform: their default list
     // depends on the host (RDNA 2), not only on LARP_HEAP_NONUNIFORM.
     for program in larp_shader::emit::heap_nonuniform_programs() {
@@ -603,6 +609,17 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    match &s.mesh_emulation {
+        Some(emu) => {
+            word(&mut out, 1);
+            word(&mut out, emu.vs_dxil.len() as u32);
+            out.extend(&emu.vs_dxil);
+            word(&mut out, emu.max_vertices);
+            word(&mut out, emu.max_primitives);
+            word(&mut out, emu.group_stride_bytes);
+        }
+        None => word(&mut out, 0),
+    }
     out
 }
 
@@ -688,6 +705,16 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let mesh_emulation = match r.word()? {
+        0 => None,
+        1 => Some(larp_shader::emit::MeshEmulation {
+            vs_dxil: r.list()?,
+            max_vertices: r.word()?,
+            max_primitives: r.word()?,
+            group_stride_bytes: r.word()?,
+        }),
+        _ => return None,
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -703,6 +730,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        mesh_emulation,
     })
 }
 
