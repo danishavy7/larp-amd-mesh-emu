@@ -4911,8 +4911,9 @@ impl State {
         if !self.bind_as(list, &e.compute, false, true) || !self.prepare_for(list, false, true) {
             return false;
         }
+        // A marker before each command (device-removed data, `LARP_D3D12_DRED`).
         #[cfg(not(feature = "diagnostics"))]
-        list.note_program(|| self.program_text("mesh"));
+        let name = crate::host::dred_on().then(|| self.program_text("mesh"));
         let Some(graphics) = crate::pipeline::host_pipeline(self.pipeline as This).map(|p| self.quad_pipeline(p))
         else {
             return false;
@@ -4933,10 +4934,18 @@ impl State {
                 l.SetPipelineState(&e.compute.pso);
                 l.SetComputeRoot32BitConstants(e.control, 4, control.as_ptr().cast(), 0);
             }
+            #[cfg(not(feature = "diagnostics"))]
+            if let Some(name) = &name {
+                list.note_program(|| format!("{name} (mesh emulation compute, part {part} of {parts}, capacity {capacity})"));
+            }
             run(l, part, true);
             crate::barriers::record_globals(l, &[crate::barriers::MESH_EMU_WRITTEN]);
             // SAFETY: as above.
             unsafe { l.SetPipelineState(&graphics.pso) };
+            #[cfg(not(feature = "diagnostics"))]
+            if let Some(name) = &name {
+                list.note_program(|| format!("{name} (mesh emulation draw, part {part} of {parts})"));
+            }
             run(l, part, false);
             crate::barriers::record_globals(l, &[crate::barriers::MESH_EMU_READ]);
         }
