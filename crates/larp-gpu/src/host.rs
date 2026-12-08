@@ -6431,8 +6431,8 @@ pub(crate) struct MeshEmuBuffers {
     #[allow(dead_code)]
     second: ID3D12Resource,
     pub(crate) second_gpu: u64,
-    #[allow(dead_code)]
-    meta: ID3D12Resource,
+    /// The metadata (a counted dispatch's draw arguments, `crate::mesh_emu::meta`).
+    pub(crate) meta: ID3D12Resource,
     pub(crate) meta_gpu: u64,
 }
 

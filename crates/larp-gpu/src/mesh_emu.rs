@@ -1,12 +1,13 @@
 //! Indirect mesh dispatches on a host GPU without mesh shaders
 //! (`crate::pipeline::host::EmulatedMesh`, `crate::draw`). An emulated
 //! dispatch is a compute dispatch of the mesh program and a draw of what it
-//! wrote, an instance a group, and the output buffer holds only so many
-//! groups (`crate::host::MeshEmuBuffers`): so each title record becomes
-//! [`SLOT_BYTES`]-byte slots, one a part of at most `capacity` groups, each
-//! with the arguments of the dispatch and of the draw. A compute shader of
-//! ours writes them on the GPU, where the title's own passes wrote its
-//! records, into the list's indirect scratch (`HostList::indirect_slot`).
+//! wrote, an instance a group. Each title record becomes a
+//! [`SLOT_BYTES`]-byte slot with the arguments of the dispatch and of the
+//! draw, which a compute shader of ours writes on the GPU, where the title's
+//! own passes wrote its records, into the list's indirect scratch
+//! (`HostList::indirect_slot`). Unbatched, every record runs in one compute
+//! pass whose groups take their place in the output by an atomic count in
+//! the metadata ([`meta`]), then one draw of them (`State::execute_emulated_mesh`).
 //!
 //! A record over 65,535 groups is a slot the title has not filled, as the
 //! argument clamp takes it (`crate::indirect`): it runs empty.
@@ -28,8 +29,6 @@ pub(crate) const VERSION: &str = "3_4_5";
 pub(crate) const SLOT_BYTES: u32 = 32;
 /// Where in a slot its draw's arguments are.
 pub(crate) const DRAW_AT: u64 = 16;
-/// The most parts a record runs in; groups past them run nowhere.
-pub(crate) const MOST_PARTS: u32 = 16;
 
 // Written for `D3DCompile` (Microsoft's, and vkd3d-shader's under Wine):
 // structured word buffers, no embedded root signature.
@@ -83,6 +82,29 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+// The metadata of a counted dispatch (`State::execute_emulated_mesh`): its
+// draw's arguments, word 1 the groups the compute pass placed by its atomic
+// count. Mode 0 starts them (`arg`: the vertices of an instance); mode 1
+// bounds the groups by the output's (`arg`). From VIctory (victory-rx580).
+const META_SOURCE: &str = r#"
+cbuffer Meta : register(b0) {
+    uint mode;
+    uint arg;
+};
+RWStructuredBuffer<uint> meta : register(u0);
+[numthreads(1, 1, 1)]
+void main() {
+    if (mode == 0u) {
+        meta[0] = arg;
+        meta[1] = 0u;
+        meta[2] = 0u;
+        meta[3] = 0u;
+    } else {
+        meta[1] = min(meta[1], arg);
+    }
+}
+"#;
+
 struct Prep {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -105,16 +127,30 @@ fn prep() -> Option<&'static Prep> {
     .as_ref()
 }
 
-fn make() -> windows::core::Result<Prep> {
+fn meta_prep() -> Option<&'static Prep> {
+    static PREP: std::sync::OnceLock<Option<Prep>> = std::sync::OnceLock::new();
+    PREP.get_or_init(|| match make_meta() {
+        Ok(p) => Some(p),
+        Err(e) => {
+            tracing::warn!(error = %e, "mesh emulation: no metadata shader, counted indirect mesh dispatches dropped");
+            None
+        }
+    })
+    .as_ref()
+}
+
+/// `source`'s `main` compiled for `cs_5_1`, with its root signature made
+/// of `params`.
+fn compile(source: &str, name: windows::core::PCSTR, params: &[D3D12_ROOT_PARAMETER]) -> windows::core::Result<Prep> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
-            s!("mesh_emu_records"),
+            source.as_ptr().cast(),
+            source.len(),
+            name,
             None,
             None,
             s!("main"),
@@ -131,20 +167,12 @@ fn make() -> windows::core::Result<Prep> {
             let text = unsafe {
                 std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize())
             };
-            tracing::warn!("mesh emulation: its record shader did not compile: {}", String::from_utf8_lossy(text));
+            tracing::warn!("mesh emulation: a shader of ours did not compile: {}", String::from_utf8_lossy(text));
         }
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    let root = crate::host::root_signature_from_params(
-        device,
-        &[
-            crate::host::root_param_constants(0, 8),
-            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
-            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
-            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
-        ],
-    )?;
+    let root = crate::host::root_signature_from_params(device, params)?;
     // SAFETY: the blob's own bytes; a borrowed root signature.
     unsafe {
         let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
@@ -157,10 +185,50 @@ fn make() -> windows::core::Result<Prep> {
     }
 }
 
-/// The parts of a record whose groups `capacity` hold at a time: enough
-/// for 65,535 groups, at most [`MOST_PARTS`].
-pub(crate) fn parts(capacity: u32) -> u32 {
-    65_535u32.div_ceil(capacity.max(1)).clamp(1, MOST_PARTS)
+fn make() -> windows::core::Result<Prep> {
+    compile(
+        SOURCE,
+        s!("mesh_emu_records"),
+        &[
+            crate::host::root_param_constants(0, 8),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ],
+    )
+}
+
+fn make_meta() -> windows::core::Result<Prep> {
+    compile(
+        META_SOURCE,
+        s!("mesh_emu_meta"),
+        &[
+            crate::host::root_param_constants(0, 2),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ],
+    )
+}
+
+/// Records, in `list`, the metadata pass at `meta_gpu` ([`META_SOURCE`]:
+/// mode 0 starts it with `arg` vertices an instance, mode 1 bounds its
+/// groups by `arg`), with no barrier. Binds a compute root signature and
+/// pipeline of its own. False, with nothing recorded, without the shader.
+pub(crate) fn meta(list: &HostList, meta_gpu: u64, mode: u32, arg: u32) -> bool {
+    let Some(p) = meta_prep() else {
+        return false;
+    };
+    let constants = [mode, arg];
+    // SAFETY: an open list; our root signature and pipeline; the metadata
+    // buffer lives as long as the process.
+    unsafe {
+        let l = &list.list;
+        l.SetComputeRootSignature(&p.root);
+        l.SetPipelineState(&p.pso);
+        l.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+        l.SetComputeRootUnorderedAccessView(1, meta_gpu);
+        l.Dispatch(1, 1, 1);
+    }
+    true
 }
 
 /// The most emulated dispatches a batch holds before it is flushed
@@ -303,15 +371,6 @@ mod tests {
     }
 
     #[test]
-    fn parts_cover_the_most_groups_a_record_asks() {
-        assert_eq!(parts(65_535), 1);
-        assert_eq!(parts(32_768), 2);
-        assert_eq!(parts(10_000), 7);
-        assert_eq!(parts(1), MOST_PARTS);
-        assert_eq!(parts(0), MOST_PARTS);
-    }
-
-    #[test]
     #[ignore = "requires D3D12"]
     fn records_become_their_parts_slots_on_the_card() {
         use crate::hostmem::Pool;
@@ -408,5 +467,67 @@ mod tests {
             .into_owned()
         });
         assert!(compiled.is_ok(), "{text:?}");
+    }
+
+    /// A counted dispatch's plumbing (`State::execute_emulated_mesh`): the
+    /// slots of three records bounded by a count of two, the metadata
+    /// started, one `ExecuteIndirect` of every record (a stand-in for the mesh
+    /// program counting its groups as the translation does, word 1), the
+    /// groups bounded by the output's, then the draw's arguments.
+    #[test]
+    #[ignore = "requires D3D12"]
+    fn a_counted_dispatch_places_its_groups_and_draws_them_bounded() {
+        use crate::hostmem::Pool;
+        const COUNTING: &str = r#"
+RWStructuredBuffer<uint> meta : register(u0);
+[numthreads(1, 1, 1)]
+void main() {
+    uint was;
+    InterlockedAdd(meta[1], 1u, was);
+}
+"#;
+        let host = host().expect("host device");
+        let counting = compile(COUNTING, s!("counting"), &[crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)])
+            .expect("counting shader");
+        let words: [u32; 13] = [5, 1, 1, 0, 0xFFFF_FFFF, 1, 1, 0, 3, 1, 1, 0, 2];
+        let (src, data) = host.upload_buffer(Pool::Upload, 64).expect("upload buffer");
+        // SAFETY: a mapped buffer of 64 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), data, 52) };
+        let meta_buffer = host.uav_buffer(Pool::Geometry, 256).expect("metadata");
+        // SAFETY: a live buffer.
+        let meta_gpu = unsafe { meta_buffer.GetGPUVirtualAddress() };
+        let dispatch = crate::draw::host_signature(2, SLOT_BYTES).expect("dispatch signature");
+        for (capacity, groups) in [(65_535, 5), (4, 4)] {
+            let list = host.new_list().expect("host list");
+            let ask = Ask { stride: 16, records: 3, verts: 192, capacity: 65_535, parts: 1 };
+            let (slots, at) = slots(&list, (&src, 0), Some((&src, 48)), &ask).expect("slots");
+            assert!(meta(&list, meta_gpu, 0, 192));
+            crate::barriers::record_globals(&list.list, &[crate::barriers::MESH_EMU_META]);
+            // SAFETY: an open list; our root signature and pipeline; live buffers.
+            unsafe {
+                let l = &list.list;
+                l.SetComputeRootSignature(&counting.root);
+                l.SetPipelineState(&counting.pso);
+                l.SetComputeRootUnorderedAccessView(0, meta_gpu);
+                l.ExecuteIndirect(&dispatch, 3, &slots, at, None, 0);
+            }
+            crate::barriers::record_globals(&list.list, &[crate::barriers::MESH_EMU_META]);
+            assert!(meta(&list, meta_gpu, 1, capacity));
+            crate::barriers::record_globals(&list.list, &[crate::barriers::MESH_EMU_ARGS]);
+            let back = host.read_back_buffer(Pool::ReadBack, 16).expect("read back buffer");
+            crate::barriers::wait(&list, crate::barriers::Wait::CopyBefore);
+            // SAFETY: an open list; live buffers holding the range.
+            unsafe { list.list.CopyBufferRegion(&back, 0, &meta_buffer, 0, 16) };
+            list.close();
+            host.execute(&[&list]);
+            let mut read = std::ptr::null_mut();
+            // SAFETY: the list has run; the mapping spans 16 bytes.
+            let got = unsafe {
+                back.Map(0, None, Some(&mut read)).expect("map");
+                std::slice::from_raw_parts(read.cast::<u32>(), 4).to_vec()
+            };
+            // Record 0's five groups; record 1 not filled; record 2 past the count.
+            assert_eq!(got, [192, groups, 0, 0], "capacity {capacity}");
+        }
     }
 }
