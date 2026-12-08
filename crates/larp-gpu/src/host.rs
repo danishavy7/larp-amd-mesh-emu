@@ -1965,7 +1965,13 @@ fn create() -> windows::core::Result<Host> {
         let barycentrics = device_barycentrics(&device);
         larp_shader::emit::set_emulate_mesh(!mesh);
         larp_shader::emit::set_barycentrics_supported(barycentrics);
-        tracing::info!(mesh, barycentrics, emulate_mesh = !mesh, "host device: mesh shaders and barycentrics");
+        tracing::info!(
+            mesh,
+            barycentrics,
+            emulate_mesh = !mesh,
+            mesh_emu_version = crate::mesh_emu::VERSION,
+            "host device: mesh shaders and barycentrics"
+        );
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -6436,7 +6442,11 @@ pub(crate) fn mesh_emu_buffers() -> Option<&'static MeshEmuBuffers> {
             name(&meta, || "mesh emulation metadata".into());
             // SAFETY: live buffers.
             let (output_gpu, meta_gpu) = unsafe { (output.GetGPUVirtualAddress(), meta.GetGPUVirtualAddress()) };
-            tracing::info!(bytes = MESH_EMU_OUTPUT_BYTES, "mesh emulation: output buffer made");
+            tracing::info!(
+                bytes = MESH_EMU_OUTPUT_BYTES,
+                mesh_emu_version = crate::mesh_emu::VERSION,
+                "mesh emulation: output buffer made"
+            );
             Some(MeshEmuBuffers { output, output_gpu, meta, meta_gpu })
         })
         .as_ref()

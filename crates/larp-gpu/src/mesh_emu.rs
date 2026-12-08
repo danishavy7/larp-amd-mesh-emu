@@ -18,6 +18,11 @@ use windows::core::s;
 
 use crate::host::{HostList, host};
 
+/// Which port of the mesh emulation this build runs, said in the logs
+/// (`mesh_emu_version`): `3_4`, stages 3 and 4 of `PLANO.md` (a dispatch
+/// and a draw per part, no batches); `3_4_5`, with stage 5's batches.
+pub(crate) const VERSION: &str = "3_4";
+
 /// The bytes of a part's slot: `DispatchArguments` (x, 1, 1) and a pad
 /// word, then `DrawArguments` (vertices, instances = x, 0, 0).
 pub(crate) const SLOT_BYTES: u32 = 32;
