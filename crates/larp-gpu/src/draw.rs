@@ -22,7 +22,7 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
-use crate::pipeline::host::HostPipeline;
+use crate::pipeline::host::{EmulatedMesh, HostPipeline};
 use crate::tablefill::Described;
 
 /// A root argument as the title set it.
@@ -4832,85 +4832,122 @@ impl State {
         out
     }
 
-    /// A mesh dispatch of `x` groups on a host GPU without mesh shaders
-    /// (`crate::pipeline::host::EmulatedMesh`), in parts of as many groups
-    /// as the output buffer holds: per part the mesh program runs as a
-    /// compute shader on what the title bound for its draw and writes the
-    /// groups' vertices and primitives, and a draw, an instance a group,
-    /// reads them back in its vertex stage. False if it must not run.
-    fn dispatch_emulated_mesh(&mut self, list: &HostList, x: u32) -> bool {
-        if x == 0 {
-            return true;
-        }
+    /// The pipeline of an emulated mesh dispatch
+    /// (`crate::pipeline::host::EmulatedMesh`), the buffers it goes through
+    /// and the groups a part of it holds. None if it must not run.
+    fn emulated_mesh(&mut self) -> Option<(&'static EmulatedMesh, &'static crate::host::MeshEmuBuffers, u32)> {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return None;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
+        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         if p.compute || !p.mesh {
             once!("draw: a mesh dispatch with another kind of pipeline is dropped");
-            return false;
+            return None;
         }
         let Some(e) = self.quad_pipeline(p).emulated.as_deref() else {
             once!("mesh emulation: a mesh pipeline made without it is dropped");
-            return false;
+            return None;
         };
         let Some(buffers) = crate::host::mesh_emu_buffers() else {
             once!("mesh emulation: dropped, no output buffer");
-            return false;
+            return None;
         };
         let capacity = (crate::host::MESH_EMU_OUTPUT_BYTES / u64::from(e.group_stride.max(1))).min(65_535) as u32;
         if capacity == 0 {
             once!("mesh emulation: dropped, a group's output is larger than the output buffer");
+            return None;
+        }
+        Some((e, buffers, capacity))
+    }
+
+    /// A mesh dispatch of `x` groups on a host GPU without mesh shaders, in
+    /// parts of as many groups as the output buffer holds. False if it must
+    /// not run.
+    fn dispatch_emulated_mesh(&mut self, list: &HostList, x: u32) -> bool {
+        if x == 0 {
+            return true;
+        }
+        let Some((e, buffers, capacity)) = self.emulated_mesh() else {
+            return false;
+        };
+        let parts = x.div_ceil(capacity);
+        self.run_emulated_mesh(list, e, buffers, (capacity, parts, parts), |l, part, compute| {
+            let first = part * capacity;
+            let n = (x - first).min(capacity);
+            // SAFETY: an open list with everything set.
+            unsafe {
+                if compute {
+                    l.Dispatch(n, 1, 1);
+                } else {
+                    l.DrawInstanced(3 * e.max_primitives, n, 0, 0);
+                }
+            }
+        })
+    }
+
+    /// Records the parts of an emulated mesh dispatch: binds the mesh
+    /// program as a compute shader on what the title bound for its draw and
+    /// the graphics pipeline that draws what it wrote, then per part the
+    /// compute pass, the draw, and the barriers between them. `(capacity,
+    /// parts, per_record)`: the groups a part holds, the parts, and the
+    /// parts of a record (part k's first group is `k % per_record *
+    /// capacity`). `run(list, part, compute)` records the part's dispatch
+    /// or draw. False if it must not run.
+    fn run_emulated_mesh(
+        &mut self,
+        list: &HostList,
+        e: &EmulatedMesh,
+        buffers: &crate::host::MeshEmuBuffers,
+        (capacity, parts, per_record): (u32, u32, u32),
+        mut run: impl FnMut(&ID3D12GraphicsCommandList, u32, bool),
+    ) -> bool {
+        // The mesh program, on the title's graphics state; then the draw's
+        // pipeline, which stays bound after.
+        if !self.bind_as(list, &e.compute, false, true) || !self.prepare_for(list, false, true) {
             return false;
         }
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("mesh"));
+        let Some(graphics) = crate::pipeline::host_pipeline(self.pipeline as This).map(|p| self.quad_pipeline(p))
+        else {
+            return false;
+        };
         let l = &list.list;
-        let mut done = 0;
-        while done < x {
-            let n = (x - done).min(capacity);
-            // The mesh program, on the title's graphics state.
-            if !self.bind_as(list, &e.compute, false, true) {
-                return false;
-            }
-            let control = [done, capacity, 0, 0];
-            // SAFETY: an open list with the compute root signature of these
-            // parameters set; the buffers live as long as the process.
-            unsafe {
-                l.SetComputeRoot32BitConstants(e.control, 4, control.as_ptr().cast(), 0);
-                l.SetComputeRootUnorderedAccessView(e.output, buffers.output_gpu);
-                l.SetComputeRootUnorderedAccessView(e.meta, buffers.meta_gpu);
-                l.Dispatch(n, 1, 1);
-            }
-            for param in [e.control, e.output, e.meta] {
-                self.sent.forget(true, param);
-            }
-            crate::barriers::record_globals(l, &[crate::barriers::MESH_EMU_WRITTEN]);
-            // The draw of what it wrote.
-            let drawn = self.prepare_for(list, false, true);
-            if drawn {
-                // SAFETY: an open list with the graphics root signature of
-                // the parameter set; the buffer lives as long as the process.
-                unsafe {
-                    l.SetGraphicsRootShaderResourceView(e.vertices, buffers.output_gpu);
-                    l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
-                    l.DrawInstanced(3 * e.max_primitives, n, 0, 0);
-                }
-                self.sent.forget(false, e.vertices);
-                DRAWN.fetch_add(1, Ordering::Relaxed);
-            }
-            crate::barriers::record_globals(l, &[crate::barriers::MESH_EMU_READ]);
-            if !drawn {
-                return false;
-            }
-            done += n;
+        // SAFETY: an open list with both root signatures of these parameters
+        // set; the buffers live as long as the process.
+        unsafe {
+            l.SetComputeRootUnorderedAccessView(e.output, buffers.output_gpu);
+            l.SetComputeRootUnorderedAccessView(e.meta, buffers.meta_gpu);
+            l.SetGraphicsRootShaderResourceView(e.vertices, buffers.output_gpu);
+            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
         }
+        for part in 0..parts {
+            let control = [part % per_record.max(1) * capacity, capacity, 0, 0];
+            // SAFETY: as above; the pipelines are held by the title's.
+            unsafe {
+                l.SetPipelineState(&e.compute.pso);
+                l.SetComputeRoot32BitConstants(e.control, 4, control.as_ptr().cast(), 0);
+            }
+            run(l, part, true);
+            crate::barriers::record_globals(l, &[crate::barriers::MESH_EMU_WRITTEN]);
+            // SAFETY: as above.
+            unsafe { l.SetPipelineState(&graphics.pso) };
+            run(l, part, false);
+            crate::barriers::record_globals(l, &[crate::barriers::MESH_EMU_READ]);
+        }
+        list.keep(&e.compute.pso);
+        list.keep(&e.compute.root);
+        // What the binds take as sent is not what the list has now.
+        for param in [e.control, e.output, e.meta] {
+            self.sent.forget(true, param);
+        }
+        self.sent.forget(false, e.vertices);
+        self.host_pipeline = graphics.pso.as_raw() as usize;
         // The title's own topology for its next draws.
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
+        DRAWN.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -6601,6 +6638,14 @@ impl State {
             },
             None => None,
         };
+        // Without mesh shaders on the host: the emulated dispatch's parts.
+        if kind == MESH && larp_shader::emit::emulate_mesh() {
+            let ran = self.execute_emulated_mesh(list, (stride, max), (&args, arguments, len), counter.as_ref());
+            if !ran {
+                why("mesh emulation could not run");
+            }
+            return ran;
+        }
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()
@@ -6742,6 +6787,72 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         true
+    }
+}
+
+impl State {
+    /// An indirect mesh dispatch on a host GPU without mesh shaders: the
+    /// title's `max` records `stride` bytes apart at `arguments` (`len`
+    /// bytes of `args`), bounded by the count `counter` holds, become the
+    /// slots of their parts (`crate::mesh_emu`), executed one by one: each
+    /// record's groups the compute pass writes, then the draw reads. False
+    /// if it cannot run on the host.
+    fn execute_emulated_mesh(
+        &mut self,
+        list: &HostList,
+        (stride, max): (u32, u32),
+        (args, arguments, len): (&std::sync::Arc<crate::shadow::Shadow>, u64, u64),
+        counter: Option<&(std::sync::Arc<crate::shadow::Shadow>, u64)>,
+    ) -> bool {
+        if max == 0 {
+            return true;
+        }
+        let Some((e, buffers, capacity)) = self.emulated_mesh() else {
+            return false;
+        };
+        let (Some(dispatch), Some(draw)) = (
+            host_signature(2, crate::mesh_emu::SLOT_BYTES),
+            host_signature(0, crate::mesh_emu::SLOT_BYTES),
+        ) else {
+            return false;
+        };
+        args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+        if let Some((s, at)) = counter {
+            s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
+        }
+        let per_record = crate::mesh_emu::parts(capacity);
+        if per_record == crate::mesh_emu::MOST_PARTS && capacity * per_record < 65_535 {
+            once!(capacity, "mesh emulation: an indirect record's groups past the parts it runs in are not drawn");
+        }
+        let ask = crate::mesh_emu::Ask {
+            stride,
+            records: max,
+            verts: 3 * e.max_primitives,
+            capacity,
+            parts: per_record,
+        };
+        let count = counter.map(|(s, at)| (&s.buffer, s.offset(*at)));
+        let Some((slots, at)) = crate::mesh_emu::slots(list, (&args.buffer, args.offset(arguments)), count, &ask) else {
+            return false;
+        };
+        // (The slots' writer bound a compute pipeline and root of its own.)
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        list.keep(&slots);
+        let parts = max * per_record;
+        let slot = u64::from(crate::mesh_emu::SLOT_BYTES);
+        self.run_emulated_mesh(list, e, buffers, (capacity, parts, per_record), |l, part, compute| {
+            let at = at + u64::from(part) * slot;
+            // SAFETY: an open list with everything set; the list holds the
+            // scratch and the signatures are cached.
+            unsafe {
+                if compute {
+                    l.ExecuteIndirect(&dispatch, 1, &slots, at, None, 0);
+                } else {
+                    l.ExecuteIndirect(&draw, 1, &slots, at + crate::mesh_emu::DRAW_AT, None, 0);
+                }
+            }
+        })
     }
 }
 
