@@ -21,7 +21,7 @@ use crate::host::{HostList, host};
 /// Which port of the mesh emulation this build runs, said in the logs
 /// (`mesh_emu_version`): `3_4`, stages 3 and 4 of `PLANO.md` (a dispatch
 /// and a draw per part, no batches); `3_4_5`, with stage 5's batches.
-pub(crate) const VERSION: &str = "3_4";
+pub(crate) const VERSION: &str = "3_4_5";
 
 /// The bytes of a part's slot: `DispatchArguments` (x, 1, 1) and a pad
 /// word, then `DrawArguments` (vertices, instances = x, 0, 0).
@@ -163,9 +163,47 @@ pub(crate) fn parts(capacity: u32) -> u32 {
     65_535u32.div_ceil(capacity.max(1)).clamp(1, MOST_PARTS)
 }
 
+/// The most emulated dispatches a batch holds before it is flushed
+/// (`crate::draw`'s `flush_emu_batch`): `LARP_MESH_EMU_BATCH`, 16 by
+/// default; 0 or 1 turns batches off (each dispatch runs as in version
+/// `3_4`, its compute pass and draw at once).
+pub(crate) fn batch_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("LARP_MESH_EMU_BATCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(16)
+            .min(256)
+    })
+}
+
+/// Whether emulated dispatches are batched ([`batch_limit`]).
+pub(crate) fn batching() -> bool {
+    batch_limit() > 1
+}
+
+/// The groups a batched indirect record holds (VIctory's tiers, from
+/// victory-rx580: a record's place in a bank of 2 to 32 MiB by the bytes of
+/// a group, at least 710 groups up to 23,600 bytes a group, more than the
+/// 657 the largest record seen asked). A record's groups past them are not
+/// drawn; a dispatch that cannot be batched runs as in version `3_4`.
+pub(crate) fn record_groups(group_stride: u32) -> u32 {
+    let bytes: u64 = match group_stride {
+        0..=2_800 => 2 << 20,
+        2_801..=5_800 => 4 << 20,
+        5_801..=11_800 => 8 << 20,
+        11_801..=23_600 => 16 << 20,
+        _ => 32 << 20,
+    };
+    let bytes = bytes.min(crate::host::MESH_EMU_OUTPUT_BYTES);
+    (bytes / u64::from(group_stride.max(1))).min(65_535) as u32
+}
+
 /// What [`slots`] is asked for: the title's `records` records `stride`
 /// bytes apart, a group's `verts` vertices, the groups a part holds and
 /// the parts of a record.
+#[derive(Clone, Copy)]
 pub(crate) struct Ask {
     pub(crate) stride: u32,
     pub(crate) records: u32,
@@ -182,29 +220,58 @@ pub(crate) struct Ask {
 /// not fit.
 pub(crate) fn slots(
     list: &HostList,
-    (src, src_offset): (&ID3D12Resource, u64),
+    src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     ask: &Ask,
 ) -> Option<(ID3D12Resource, u64)> {
-    let p = prep()?;
-    if ask.stride < 4 || !ask.stride.is_multiple_of(4) || !src_offset.is_multiple_of(4) {
+    let place = place(list, src.1, count.map(|c| c.1), ask)?;
+    if !record(&list.list, src, count, ask, (&place.0, place.1)) {
+        return None;
+    }
+    crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+    Some(place)
+}
+
+/// Where in the list's indirect scratch the slots of `ask` go, taken now
+/// (a place no earlier write of the recording took): what a batch asks
+/// when it places a record (`crate::draw`'s `place_emu`) and writes it
+/// at its flush ([`record`]). None if the layout does not fit the shader.
+pub(crate) fn place(list: &HostList, src_offset: u64, count_offset: Option<u64>, ask: &Ask) -> Option<(ID3D12Resource, u64)> {
+    prep()?;
+    if ask.stride < 4
+        || !ask.stride.is_multiple_of(4)
+        || !src_offset.is_multiple_of(4)
+        || count_offset.is_some_and(|o| !o.is_multiple_of(4))
+    {
         return None;
     }
     let total = ask.records.checked_mul(ask.parts)?;
-    let (dst, at) = list.indirect_slot(u64::from(total) * u64::from(SLOT_BYTES))?;
+    list.indirect_slot(u64::from(total) * u64::from(SLOT_BYTES))
+}
+
+/// Records the writing of the slots of `ask` into `(dst, at)`, a place
+/// [`place`] gave, with no barrier: the caller orders it before the
+/// fetch. False, with nothing recorded, without the shader.
+pub(crate) fn record(
+    l: &ID3D12GraphicsCommandList,
+    (src, src_offset): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    ask: &Ask,
+    (dst, at): (&ID3D12Resource, u64),
+) -> bool {
+    let Some(p) = prep() else {
+        return false;
+    };
+    let total = ask.records * ask.parts;
     // Root views take any address on 4 bytes: each from its own word.
     // SAFETY: live buffers.
     let (src_gpu, dst_gpu) = unsafe { (src.GetGPUVirtualAddress() + src_offset, dst.GetGPUVirtualAddress() + at) };
     let (count_gpu, has_count) = match count {
-        Some((buffer, offset)) if offset.is_multiple_of(4) => {
-            // SAFETY: a live buffer.
-            (unsafe { buffer.GetGPUVirtualAddress() } + offset, 1u32)
-        }
-        Some(_) => return None,
+        // SAFETY: a live buffer.
+        Some((buffer, offset)) => (unsafe { buffer.GetGPUVirtualAddress() } + offset, 1u32),
         None => (src_gpu, 0),
     };
     let constants = [ask.stride, ask.records, 0, has_count, 0, ask.verts, ask.capacity, ask.parts];
-    let l = &list.list;
     // SAFETY: an open list; our root signature and pipeline; the title's
     // buffers stay in the common state, as the argument clamp reads them;
     // the scratch is the list's.
@@ -217,13 +284,23 @@ pub(crate) fn slots(
         l.SetComputeRootUnorderedAccessView(3, dst_gpu);
         l.Dispatch(total.div_ceil(64), 1, 1);
     }
-    crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
-    Some((dst, at))
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_records_hold_the_tiers_groups() {
+        assert_eq!(record_groups(2_800), (2 << 20) / 2_800);
+        assert!(record_groups(2_800) >= 710);
+        assert!(record_groups(5_800) >= 710);
+        assert!(record_groups(11_800) >= 710);
+        assert!(record_groups(23_600) >= 710);
+        assert_eq!(record_groups(64), 32_768);
+        assert_eq!(record_groups(64 << 20), 0);
+    }
 
     #[test]
     fn parts_cover_the_most_groups_a_record_asks() {
@@ -264,6 +341,43 @@ mod tests {
         let slot = |x: u32| [x, 1, 1, 0, 192, x, 0, 0];
         let want: Vec<u32> = [2, 2, 1, 0, 0, 0, 0, 0, 0].into_iter().flat_map(slot).collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12"]
+    fn records_placed_first_are_written_at_the_flush() {
+        use crate::hostmem::Pool;
+        let host = host().expect("host device");
+        // Two jobs of a batch, as `place_emu` takes them: placed, then both
+        // written before one barrier.
+        let words: [u32; 8] = [700, 1, 1, 0, 9, 1, 1, 0];
+        let (src, data) = host.upload_buffer(Pool::Upload, 32).expect("upload buffer");
+        // SAFETY: a mapped buffer of 32 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), data, 32) };
+        let list = host.new_list().expect("host list");
+        let first = Ask { stride: 16, records: 1, verts: 3, capacity: 748, parts: 1 };
+        let second = Ask { verts: 6, capacity: 4, ..first };
+        let a = place(&list, 0, None, &first).expect("first place");
+        let b = place(&list, 16, None, &second).expect("second place");
+        assert!(record(&list.list, (&src, 0), None, &first, (&a.0, a.1)));
+        assert!(record(&list.list, (&src, 16), None, &second, (&b.0, b.1)));
+        crate::barriers::wait(&list, crate::barriers::Wait::CopyBefore);
+        let bytes = u64::from(SLOT_BYTES);
+        let back = host.read_back_buffer(Pool::ReadBack, 2 * bytes).expect("read back buffer");
+        // SAFETY: an open list; live buffers holding the ranges.
+        unsafe {
+            list.list.CopyBufferRegion(&back, 0, &a.0, a.1, bytes);
+            list.list.CopyBufferRegion(&back, bytes, &b.0, b.1, bytes);
+        }
+        list.close();
+        host.execute(&[&list]);
+        let mut read = std::ptr::null_mut();
+        // SAFETY: the list has run; the mapping spans both slots.
+        let got = unsafe {
+            back.Map(0, None, Some(&mut read)).expect("map");
+            std::slice::from_raw_parts(read.cast::<u32>(), 16).to_vec()
+        };
+        assert_eq!(got, [700, 1, 1, 0, 3, 700, 0, 0, 4, 1, 1, 0, 6, 4, 0, 0]);
     }
 
     #[test]

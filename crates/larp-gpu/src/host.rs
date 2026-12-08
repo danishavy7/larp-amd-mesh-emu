@@ -1970,6 +1970,7 @@ fn create() -> windows::core::Result<Host> {
             barycentrics,
             emulate_mesh = !mesh,
             mesh_emu_version = crate::mesh_emu::VERSION,
+            mesh_emu_batch = crate::mesh_emu::batch_limit(),
             "host device: mesh shaders and barycentrics"
         );
         let messages = debug
@@ -6424,6 +6425,12 @@ pub(crate) struct MeshEmuBuffers {
     #[allow(dead_code)]
     output: ID3D12Resource,
     pub(crate) output_gpu: u64,
+    /// The second bank batches write while the first one's draws read
+    /// (`crate::draw`'s `flush_emu_batch`, version `3_4_5`): as `output`,
+    /// [`MESH_EMU_OUTPUT_BYTES`] bytes.
+    #[allow(dead_code)]
+    second: ID3D12Resource,
+    pub(crate) second_gpu: u64,
     #[allow(dead_code)]
     meta: ID3D12Resource,
     pub(crate) meta_gpu: u64,
@@ -6437,17 +6444,20 @@ pub(crate) fn mesh_emu_buffers() -> Option<&'static MeshEmuBuffers> {
         .get_or_init(|| {
             let host = host()?;
             let output = host.uav_buffer(Pool::Geometry, MESH_EMU_OUTPUT_BYTES)?;
+            let second = host.uav_buffer(Pool::Geometry, MESH_EMU_OUTPUT_BYTES)?;
             let meta = host.uav_buffer(Pool::Geometry, 256)?;
             name(&output, || "mesh emulation output".into());
+            name(&second, || "mesh emulation output (second bank)".into());
             name(&meta, || "mesh emulation metadata".into());
             // SAFETY: live buffers.
-            let (output_gpu, meta_gpu) = unsafe { (output.GetGPUVirtualAddress(), meta.GetGPUVirtualAddress()) };
+            let (output_gpu, second_gpu, meta_gpu) =
+                unsafe { (output.GetGPUVirtualAddress(), second.GetGPUVirtualAddress(), meta.GetGPUVirtualAddress()) };
             tracing::info!(
                 bytes = MESH_EMU_OUTPUT_BYTES,
                 mesh_emu_version = crate::mesh_emu::VERSION,
                 "mesh emulation: output buffer made"
             );
-            Some(MeshEmuBuffers { output, output_gpu, meta, meta_gpu })
+            Some(MeshEmuBuffers { output, output_gpu, second, second_gpu, meta, meta_gpu })
         })
         .as_ref()
 }

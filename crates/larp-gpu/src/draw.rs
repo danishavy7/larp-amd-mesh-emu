@@ -499,6 +499,9 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Emulated mesh dispatches waiting to be recorded (version `3_4_5`,
+    /// [`emu_batch`]).
+    emu_batch: emu_batch::EmuBatch,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -2160,6 +2163,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            emu_batch,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2228,6 +2232,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        emu_batch.clear();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -4969,7 +4974,11 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = if larp_shader::emit::emulate_mesh() {
-            self.dispatch_emulated_mesh(list, x)
+            if crate::mesh_emu::batching() {
+                self.queue_emulated_mesh(list, x)
+            } else {
+                self.dispatch_emulated_mesh(list, x)
+            }
         } else {
             self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
@@ -6567,6 +6576,12 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        // An execution of anything but an emulated mesh dispatch runs after
+        // the emulated ones waiting (`crate::list` keeps the batch across
+        // this call).
+        if !(kind == 10 && larp_shader::emit::emulate_mesh()) {
+            self.flush_emu_batch(list);
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -6638,9 +6653,14 @@ impl State {
             },
             None => None,
         };
-        // Without mesh shaders on the host: the emulated dispatch's parts.
+        // Without mesh shaders on the host: the emulated dispatch's parts,
+        // batched (version `3_4_5`) or at once.
         if kind == MESH && larp_shader::emit::emulate_mesh() {
-            let ran = self.execute_emulated_mesh(list, (stride, max), (&args, arguments, len), counter.as_ref());
+            let ran = if crate::mesh_emu::batching() {
+                self.queue_emulated_mesh_indirect(list, (stride, max), (&args, arguments, len), counter.as_ref())
+            } else {
+                self.execute_emulated_mesh(list, (stride, max), (&args, arguments, len), counter.as_ref())
+            };
             if !ran {
                 why("mesh emulation could not run");
             }
@@ -7543,3 +7563,5 @@ mod tests {
         forget_heap_at(kept);
     }
 }
+
+mod emu_batch;
