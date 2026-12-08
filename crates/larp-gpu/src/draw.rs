@@ -6829,39 +6829,82 @@ impl State {
         if let Some((s, at)) = counter {
             s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
         }
-        let per_record = crate::mesh_emu::parts(capacity);
-        if per_record == crate::mesh_emu::MOST_PARTS && capacity * per_record < 65_535 {
-            once!(capacity, "mesh emulation: an indirect record's groups past the parts it runs in are not drawn");
-        }
-        let ask = crate::mesh_emu::Ask {
-            stride,
-            records: max,
-            verts: 3 * e.max_primitives,
-            capacity,
-            parts: per_record,
-        };
+        // Every record in one compute pass (`ExecuteIndirect` of `max` commands, the
+        // records past the count empty), its groups placed by the metadata's atomic
+        // count in the whole output, then one draw of the groups placed: not a pass
+        // and a draw with two barriers a part of every record the title's maximum
+        // allows (thousands of empty ones, on the RX 5700 XT four frames a second
+        // and the card's removal). Groups past the output are not drawn. From
+        // VIctory (victory-rx580).
+        let verts = 3 * e.max_primitives;
+        let ask = crate::mesh_emu::Ask { stride, records: max, verts, capacity: 65_535, parts: 1 };
         let count = counter.map(|(s, at)| (&s.buffer, s.offset(*at)));
         let Some((slots, at)) = crate::mesh_emu::slots(list, (&args.buffer, args.offset(arguments)), count, &ask) else {
             return false;
         };
-        // (The slots' writer bound a compute pipeline and root of its own.)
+        list.keep(&slots);
+        if !crate::mesh_emu::meta(list, buffers.meta_gpu, 0, verts) {
+            return false;
+        }
+        crate::barriers::record_globals(&list.list, &[crate::barriers::MESH_EMU_META]);
+        // (Our passes bound a compute pipeline and root of their own.)
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        list.keep(&slots);
-        let parts = max * per_record;
-        let slot = u64::from(crate::mesh_emu::SLOT_BYTES);
-        self.run_emulated_mesh(list, e, buffers, (capacity, parts, per_record), |l, part, compute| {
-            let at = at + u64::from(part) * slot;
-            // SAFETY: an open list with everything set; the list holds the
-            // scratch and the signatures are cached.
-            unsafe {
-                if compute {
-                    l.ExecuteIndirect(&dispatch, 1, &slots, at, None, 0);
-                } else {
-                    l.ExecuteIndirect(&draw, 1, &slots, at + crate::mesh_emu::DRAW_AT, None, 0);
-                }
-            }
-        })
+        self.sent.begin(true);
+        if !self.bind_as(list, &e.compute, false, true) || !self.prepare_for(list, false, true) {
+            return false;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let name = crate::host::dred_on().then(|| self.program_text("mesh"));
+        let Some(graphics) = crate::pipeline::host_pipeline(self.pipeline as This).map(|p| self.quad_pipeline(p))
+        else {
+            return false;
+        };
+        let l = &list.list;
+        let control = [0, capacity, 1, 0];
+        #[cfg(not(feature = "diagnostics"))]
+        if let Some(name) = &name {
+            list.note_program(|| format!("{name} (mesh emulation compute, counted, {max} records, capacity {capacity})"));
+        }
+        // SAFETY: an open list with both root signatures of these parameters set;
+        // the buffers live as long as the process; the list holds the slots and
+        // the signatures are cached.
+        unsafe {
+            l.SetPipelineState(&e.compute.pso);
+            l.SetComputeRoot32BitConstants(e.control, 4, control.as_ptr().cast(), 0);
+            l.SetComputeRootUnorderedAccessView(e.output, buffers.output_gpu);
+            l.SetComputeRootUnorderedAccessView(e.meta, buffers.meta_gpu);
+            l.ExecuteIndirect(&dispatch, max, &slots, at, None, 0);
+        }
+        crate::barriers::record_globals(l, &[crate::barriers::MESH_EMU_META]);
+        let bounded = crate::mesh_emu::meta(list, buffers.meta_gpu, 1, capacity);
+        list.keep(&e.compute.pso);
+        list.keep(&e.compute.root);
+        self.host_roots[1] = 0;
+        self.sent.begin(true);
+        if !bounded {
+            return false;
+        }
+        crate::barriers::record_globals(l, &[crate::barriers::MESH_EMU_WRITTEN, crate::barriers::MESH_EMU_ARGS]);
+        #[cfg(not(feature = "diagnostics"))]
+        if let Some(name) = &name {
+            list.note_program(|| format!("{name} (mesh emulation draw, counted)"));
+        }
+        // SAFETY: as above.
+        unsafe {
+            l.SetGraphicsRootShaderResourceView(e.vertices, buffers.output_gpu);
+            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+            l.SetPipelineState(&graphics.pso);
+            l.ExecuteIndirect(&draw, 1, &buffers.meta, 0, None, 0);
+        }
+        crate::barriers::record_globals(l, &[crate::barriers::MESH_EMU_READ, crate::barriers::MESH_EMU_ARGS_READ]);
+        self.sent.forget(false, e.vertices);
+        self.host_pipeline = graphics.pso.as_raw() as usize;
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
     }
 }
 
@@ -6954,7 +6997,7 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
     // Each thread keeps the ones it asked for: the lock is taken at a
     // thread's first ask of a kind only.

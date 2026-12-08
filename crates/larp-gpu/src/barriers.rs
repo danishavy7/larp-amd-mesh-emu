@@ -400,6 +400,25 @@ pub(crate) const MESH_EMU_READ: Global = Global {
     access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
 };
 
+/// A counted emulated dispatch (`crate::draw`'s `execute_emulated_mesh`):
+/// the metadata pass's writes before the next compute pass on it.
+pub(crate) const MESH_EMU_META: Global = Global {
+    sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+    access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+};
+
+/// The metadata's draw arguments written before the draw fetches them.
+pub(crate) const MESH_EMU_ARGS: Global = Global {
+    sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+    access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+};
+
+/// The draw's fetch of the metadata done before the next pass writes it.
+pub(crate) const MESH_EMU_ARGS_READ: Global = Global {
+    sync: [SYNC_EXECUTE_INDIRECT, SYNC_COMPUTE_SHADING],
+    access: [ACCESS_INDIRECT_ARGUMENT, ACCESS_UNORDERED_ACCESS],
+};
+
 /// The barriers that take the whole of a depth texture from the common
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),
