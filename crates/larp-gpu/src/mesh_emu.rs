@@ -220,6 +220,7 @@ pub(crate) fn meta(list: &HostList, meta_gpu: u64, mode: u32, arg: u32) -> bool 
         return false;
     };
     let constants = [mode, arg];
+    list.note_emu(|| format!("emu-meta (mode {mode}, {arg})"));
     // SAFETY: an open list; our root signature and pipeline; the metadata
     // buffer lives as long as the process.
     unsafe {
@@ -273,6 +274,7 @@ pub(crate) fn slots(
         Some(_) => return None,
         None => (src_gpu, 0),
     };
+    list.note_emu(|| format!("emu-records {} (stride {}, counted {})", ask.records, ask.stride, count.is_some()));
     let constants = [ask.stride, ask.records, 0, has_count, 0, ask.verts, ask.capacity, ask.parts];
     let l = &list.list;
     // SAFETY: an open list; our root signature and pipeline; the title's

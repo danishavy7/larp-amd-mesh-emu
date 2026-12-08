@@ -4475,9 +4475,9 @@ impl State {
     }
 
     /// What a draw or dispatch runs, for the device-removed report of a
-    /// build without diagnostics (`HostList::note_program`): its kind and
+    /// build without diagnostics (`HostList::note_program`) and the notes of
+    /// the mesh emulation's commands (`HostList::note_emu`): its kind and
     /// the pipeline, whose name is its programs'.
-    #[cfg(not(feature = "diagnostics"))]
     fn program_text(&self, kind: &str) -> String {
         match crate::pipeline::host_pipeline(self.pipeline as This) {
             Some(p) => format!("{kind} {}", p.name),
@@ -4907,7 +4907,6 @@ impl State {
             return false;
         }
         // A marker before each command (device-removed data, `LARP_D3D12_DRED`).
-        #[cfg(not(feature = "diagnostics"))]
         let name = crate::host::dred_on().then(|| self.program_text("mesh"));
         let Some(graphics) = crate::pipeline::host_pipeline(self.pipeline as This).map(|p| self.quad_pipeline(p))
         else {
@@ -4929,17 +4928,15 @@ impl State {
                 l.SetPipelineState(&e.compute.pso);
                 l.SetComputeRoot32BitConstants(e.control, 4, control.as_ptr().cast(), 0);
             }
-            #[cfg(not(feature = "diagnostics"))]
             if let Some(name) = &name {
-                list.note_program(|| format!("{name} (mesh emulation compute, part {part} of {parts}, capacity {capacity})"));
+                list.note_emu(|| format!("emu-compute {name} (part {part} of {parts}, capacity {capacity})"));
             }
             run(l, part, true);
             crate::barriers::record_globals(l, &[crate::barriers::MESH_EMU_WRITTEN]);
             // SAFETY: as above.
             unsafe { l.SetPipelineState(&graphics.pso) };
-            #[cfg(not(feature = "diagnostics"))]
             if let Some(name) = &name {
-                list.note_program(|| format!("{name} (mesh emulation draw, part {part} of {parts})"));
+                list.note_emu(|| format!("emu-draw {name} (part {part} of {parts})"));
             }
             run(l, part, false);
             crate::barriers::record_globals(l, &[crate::barriers::MESH_EMU_READ]);
@@ -6854,7 +6851,6 @@ impl State {
         if !self.bind_as(list, &e.compute, false, true) || !self.prepare_for(list, false, true) {
             return false;
         }
-        #[cfg(not(feature = "diagnostics"))]
         let name = crate::host::dred_on().then(|| self.program_text("mesh"));
         let Some(graphics) = crate::pipeline::host_pipeline(self.pipeline as This).map(|p| self.quad_pipeline(p))
         else {
@@ -6862,9 +6858,8 @@ impl State {
         };
         let l = &list.list;
         let control = [0, capacity, 1, 0];
-        #[cfg(not(feature = "diagnostics"))]
         if let Some(name) = &name {
-            list.note_program(|| format!("{name} (mesh emulation compute, counted, {max} records, capacity {capacity})"));
+            list.note_emu(|| format!("emu-compute {name} (counted, {max} records, capacity {capacity})"));
         }
         // SAFETY: an open list with both root signatures of these parameters set;
         // the buffers live as long as the process; the list holds the slots and
@@ -6886,9 +6881,8 @@ impl State {
             return false;
         }
         crate::barriers::record_globals(l, &[crate::barriers::MESH_EMU_WRITTEN, crate::barriers::MESH_EMU_ARGS]);
-        #[cfg(not(feature = "diagnostics"))]
         if let Some(name) = &name {
-            list.note_program(|| format!("{name} (mesh emulation draw, counted)"));
+            list.note_emu(|| format!("emu-draw {name} (counted)"));
         }
         // SAFETY: as above.
         unsafe {
