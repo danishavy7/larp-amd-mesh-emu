@@ -11006,6 +11006,19 @@ impl HostList {
         }
     }
 
+    /// Notes a command of the mesh emulation's own about to be recorded
+    /// (`what`, its first word `emu-` and the pass), with device-removed data
+    /// on: in a build without diagnostics as [`HostList::note_program`]; in
+    /// one with as [`HostList::note_op`], so a timing run (`LARP_GPU_TIMING`)
+    /// times it apart from the title's command before it and sums it by
+    /// pass and by the title's pipeline.
+    pub(crate) fn note_emu(&self, what: impl FnOnce() -> String) {
+        #[cfg(feature = "diagnostics")]
+        self.note(what, None);
+        #[cfg(not(feature = "diagnostics"))]
+        self.note_program(what);
+    }
+
     /// A marker command with `what` as its text, and the text kept in the
     /// order recorded: the runtime's history of a list has the marker
     /// commands and not their texts, so the k-th marker is the k-th note.

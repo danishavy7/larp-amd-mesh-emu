@@ -377,8 +377,7 @@ impl State {
         // The records' slots.
         if !jobs.is_empty() {
             for j in &jobs {
-                #[cfg(not(feature = "diagnostics"))]
-                list.note_program(|| format!("mesh emulation: records {} (stride {})", j.ask.records, j.ask.stride));
+                list.note_emu(|| format!("emu-records {} (stride {}, batched)", j.ask.records, j.ask.stride));
                 crate::mesh_emu::record(
                     l,
                     (&j.src.0, j.src.1),
@@ -416,7 +415,6 @@ impl State {
                 l.SetComputeRoot32BitConstants(b.control, 4, control.as_ptr().cast(), 0);
                 l.SetComputeRootUnorderedAccessView(b.output, d.region);
                 l.SetComputeRootUnorderedAccessView(b.meta, buffers.meta_gpu);
-                #[cfg(not(feature = "diagnostics"))]
                 mark(list, b, "compute", d);
                 match &d.run {
                     EmuRun::Direct { groups, .. } => l.Dispatch(*groups, 1, 1),
@@ -443,7 +441,6 @@ impl State {
                 }
                 last = Some(g);
                 l.SetGraphicsRootShaderResourceView(b.vertices, d.region);
-                #[cfg(not(feature = "diagnostics"))]
                 mark(list, b, "draw", d);
                 match &d.run {
                     EmuRun::Direct { groups, verts } => l.DrawInstanced(*verts, *groups, 0, 0),
@@ -481,15 +478,14 @@ impl State {
 
 /// The marker of a flush's command of `d` (`what`: its compute pass or its draw), with
 /// device-removed data on.
-#[cfg(not(feature = "diagnostics"))]
 fn mark(list: &HostList, b: &EmuBinds, what: &str, d: &PendingEmuDraw) {
     if let Some(name) = &b.name {
-        list.note_program(|| {
+        list.note_emu(|| {
             let run = match &d.run {
                 EmuRun::Direct { groups, .. } => format!("{groups} groups"),
                 EmuRun::Indirect { at, .. } => format!("indirect slot at {at:#x}"),
             };
-            format!("{name} (mesh emulation {what}, batched, {run}, capacity {})", d.capacity)
+            format!("emu-{what} {name} (batched, {run}, capacity {})", d.capacity)
         });
     }
 }
