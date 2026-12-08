@@ -73,6 +73,9 @@ struct EmuBinds {
     output: u32,
     meta: u32,
     vertices: u32,
+    /// The title's pipeline, for the markers of device-removed data
+    /// (`LARP_D3D12_DRED`): each command of the flush has its own.
+    name: Option<Arc<str>>,
 }
 
 /// How a deferred dispatch runs.
@@ -206,8 +209,8 @@ impl State {
         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         let g = self.quad_pipeline(p);
         let graphics = EmuBind { root: g.root.clone(), pso: g.pso.clone(), args: self.sent.snapshot(false) };
-        #[cfg(not(feature = "diagnostics"))]
-        list.note_program(|| self.program_text("mesh"));
+        // (No marker now: the flush records one before each of its commands.)
+        let name = crate::host::dred_on().then(|| Arc::from(self.program_text("mesh")));
         Some(Arc::new(EmuBinds {
             compute,
             graphics,
@@ -215,6 +218,7 @@ impl State {
             output: e.output,
             meta: e.meta,
             vertices: e.vertices,
+            name,
         }))
     }
 
@@ -370,6 +374,8 @@ impl State {
         // The records' slots.
         if !jobs.is_empty() {
             for j in &jobs {
+                #[cfg(not(feature = "diagnostics"))]
+                list.note_program(|| format!("mesh emulation: records {} (stride {})", j.ask.records, j.ask.stride));
                 crate::mesh_emu::record(
                     l,
                     (&j.src.0, j.src.1),
@@ -407,6 +413,8 @@ impl State {
                 l.SetComputeRoot32BitConstants(b.control, 4, control.as_ptr().cast(), 0);
                 l.SetComputeRootUnorderedAccessView(b.output, d.region);
                 l.SetComputeRootUnorderedAccessView(b.meta, buffers.meta_gpu);
+                #[cfg(not(feature = "diagnostics"))]
+                mark(list, b, "compute", d);
                 match &d.run {
                     EmuRun::Direct { groups, .. } => l.Dispatch(*groups, 1, 1),
                     EmuRun::Indirect { slots, at } => l.ExecuteIndirect(&dispatch, 1, slots, *at, None, 0),
@@ -432,6 +440,8 @@ impl State {
                 }
                 last = Some(g);
                 l.SetGraphicsRootShaderResourceView(b.vertices, d.region);
+                #[cfg(not(feature = "diagnostics"))]
+                mark(list, b, "draw", d);
                 match &d.run {
                     EmuRun::Direct { groups, verts } => l.DrawInstanced(*verts, *groups, 0, 0),
                     EmuRun::Indirect { slots, at } => {
@@ -463,6 +473,21 @@ impl State {
         BATCHES.fetch_add(1, Ordering::Relaxed);
         BATCHED.fetch_add(pending.len() as u64, Ordering::Relaxed);
         log_batches();
+    }
+}
+
+/// The marker of a flush's command of `d` (`what`: its compute pass or its draw), with
+/// device-removed data on.
+#[cfg(not(feature = "diagnostics"))]
+fn mark(list: &HostList, b: &EmuBinds, what: &str, d: &PendingEmuDraw) {
+    if let Some(name) = &b.name {
+        list.note_program(|| {
+            let run = match &d.run {
+                EmuRun::Direct { groups, .. } => format!("{groups} groups"),
+                EmuRun::Indirect { at, .. } => format!("indirect slot at {at:#x}"),
+            };
+            format!("{name} (mesh emulation {what}, batched, {run}, capacity {})", d.capacity)
+        });
     }
 }
 
