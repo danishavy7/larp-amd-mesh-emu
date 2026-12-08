@@ -2302,6 +2302,36 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// See [`set_emulate_mesh`]. Off until the host device says it has no mesh shaders.
+static EMULATE_MESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// See [`set_barycentrics_supported`]. On until the host device says otherwise, as
+/// translations were made before the host was asked.
+static BARYCENTRICS_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether mesh shaders are to be emulated (a compute pass plus a pass-through vertex
+/// shader): for hosts without mesh shaders at shader model 6.6 (`MeshShaderTier` 0, such
+/// as the RX 5000 and RX 500 cards). Ported from VIctory (victory-rx580). Set when the
+/// host device is made; a host with mesh shaders keeps the native path.
+pub fn set_emulate_mesh(on: bool) {
+    EMULATE_MESH.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU supports `SV_Barycentrics`
+/// (`D3D12_OPTIONS3.BarycentricsSupported`). Ported from VIctory (victory-rx580).
+pub fn set_barycentrics_supported(on: bool) {
+    BARYCENTRICS_SUPPORTED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What [`set_emulate_mesh`] said.
+pub fn emulate_mesh() -> bool {
+    EMULATE_MESH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What [`set_barycentrics_supported`] said (`true` until it is told).
+pub fn barycentrics_supported() -> bool {
+    BARYCENTRICS_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
