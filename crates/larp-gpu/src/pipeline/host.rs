@@ -1093,6 +1093,28 @@ impl HostPipeline {
             Err(_) if super::blobs::passed_over() => return None,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline (mesh emulation, graphics): refused");
+                // The first few: the pass-through vertex stage alone (no pixel stage,
+                // no targets), to tell its fault from the pixel stage's.
+                static PROBED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if PROBED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    let mut alone = desc.clone();
+                    alone.PS = D3D12_SHADER_BYTECODE::default();
+                    alone.NumRenderTargets = 0;
+                    alone.RTVFormats = Default::default();
+                    // SAFETY: the description points at live data.
+                    let vertex_alone = match unsafe { host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&alone) } {
+                        Ok(_) => "made".to_string(),
+                        Err(e) => e.to_string(),
+                    };
+                    tracing::warn!(
+                        ?shaders,
+                        vertex_alone,
+                        depth_bounds,
+                        barycentrics = larp_shader::emit::barycentrics_supported(),
+                        state = %g.describe(),
+                        "host pipeline (mesh emulation, graphics): refused, the vertex stage alone"
+                    );
+                }
                 host.log_messages();
                 return None;
             }
