@@ -2509,6 +2509,8 @@ pub fn set_barycentrics_supported(on: bool) {
 thread_local! {
     /// For tests on this thread: [`emulate_mesh`] as given, whatever [`set_emulate_mesh`] said.
     pub(super) static TEST_EMULATE_MESH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`barycentrics_supported`] as given.
+    pub(super) static TEST_BARYCENTRICS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// What [`set_emulate_mesh`] said.
@@ -2521,7 +2523,17 @@ pub fn emulate_mesh() -> bool {
 }
 
 /// What [`set_barycentrics_supported`] said (`true` until it is told).
+///
+/// Without them (RX 5000, RX 500) pixel shaders declare no `SV_Barycentrics` and read
+/// no `attributeAtVertex`, which the host refuses in every pipeline (`E_INVALIDARG`):
+/// barycentrics read as values are zero, and an interpolation with computed weights
+/// is the host's own interpolation of the attribute. Approximate, from VIctory
+/// (victory-rx580); a card with them keeps the exact path.
 pub fn barycentrics_supported() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BARYCENTRICS.get() {
+        return on;
+    }
     BARYCENTRICS_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -3388,6 +3400,20 @@ impl<'a> Lower<'a> {
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
+                if !barycentrics_supported() {
+                    // Without host barycentrics a weighted first half of an
+                    // interpolated pair would read SV_Barycentrics (or one input
+                    // two ways): the pair is the host's interpolation (VIctory).
+                    for (_, i) in &x.io.interps {
+                        if let Interp::Interpolated { first, .. } = i {
+                            for s in first {
+                                if matches!(m.get(s), Some(Interp::Weighted { .. })) {
+                                    m.remove(s);
+                                }
+                            }
+                        }
+                    }
+                }
                 // A first half whose result is also read as data (an f16 second half keeps
                 // the other half of its dst, PS_DeferredTextured): evaluated as the pair it
                 // starts. Approximate for those other bits (P0 + i P10 on the console); a
@@ -4533,6 +4559,10 @@ impl<'a> Lower<'a> {
     /// shortcut: triangles only; on lines and points the console's i and j
     /// are not checked against the host's weights.
     fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
+        if !barycentrics_supported() {
+            // (see `barycentrics_supported`)
+            return Val::I32(self.s.m.i32(0));
+        }
         let Some(mode) = interp_mode(kind) else {
             return Val::Missing("pull-model barycentrics");
         };
@@ -13171,6 +13201,12 @@ impl<'a> Lower<'a> {
             // and P2 - P0, which is what the hardware holds for an
             // attribute the program also interpolates.
             Interp::Vertex { attribute, vertex } if self.interpolated(attribute.row) => {
+                if !barycentrics_supported() {
+                    // No vertices to read without host barycentrics: zero.
+                    let zero = self.s.m.i32(0);
+                    self.write(inst, Reg::V(reg), zero, None);
+                    return Ok(());
+                }
                 let one = Some(self.s.m.f32(1f32.to_bits()));
                 let (i, j) = if vertex == 0 {
                     (one, None)
@@ -13182,6 +13218,29 @@ impl<'a> Lower<'a> {
             Interp::Vertex { .. } => return Err("a non-provoking vertex value"),
             // A half of an interpolation with computed i or j: P0 + i P10,
             // or the old dst (f16: the third operand) + j P20.
+            // Without host barycentrics: the host's interpolation of the attribute, in
+            // the mode the program interpolates it with elsewhere (VIctory).
+            Interp::Weighted { attribute } if !barycentrics_supported() => {
+                let mode = self
+                    .x
+                    .io
+                    .interps
+                    .iter()
+                    .find_map(|(_, i)| match *i {
+                        Interp::Interpolated { attribute: a, barycentric, .. } if a.row == attribute.row => {
+                            interp_mode(barycentric)
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        self.find_input(attribute.row, attribute.channel).and_then(|(id, _)| {
+                            let mode = self.s.inputs[id].interp;
+                            (mode != 0).then_some(mode)
+                        })
+                    })
+                    .unwrap_or(2);
+                (attribute, Eval::Mode(mode))
+            }
             Interp::Weighted { attribute } if name.starts_with("v_interp_p1") => {
                 let i = Some(float(self, src)?);
                 (
@@ -13294,6 +13353,9 @@ impl<'a> Lower<'a> {
     /// interpolation with computed barycentrics, or P10 or P20): then its
     /// element is declared constant and read with `attributeAtVertex`.
     fn per_vertex(&self, row: u8) -> bool {
+        if !barycentrics_supported() {
+            return false;
+        }
         self.x.io.interps.iter().any(|(_, i)| match *i {
             Interp::Weighted { attribute } => attribute.row == row,
             Interp::Vertex { attribute, vertex } => {
@@ -13334,6 +13396,13 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
+        if !barycentrics_supported() {
+            // No `attributeAtVertex` without host barycentrics: the provoking vertex.
+            return match self.load_any_input(id, col) {
+                Val::I32(x) => Ok(x),
+                _ => Err("an input"),
+            };
+        }
         let v0 = self.vertex_input(id, col, 0);
         let c = self.cur;
         let mut acc = p0.then_some(v0);

@@ -103,6 +103,8 @@ mod bitcode;
 mod buffer_tests;
 #[cfg(test)]
 mod mesh_emu_tests;
+#[cfg(test)]
+mod no_barycentrics_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
@@ -1158,6 +1160,11 @@ fn emit_program(
     };
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
+    if pixel && !lower::barycentrics_supported() {
+        // A host without barycentrics refuses a signature that declares them, read
+        // or not (`lower::barycentrics_supported`).
+        inputs.retain(|e| e.kind != 28);
+    }
     let mut outputs = sig(FourCC::OSG1)?;
     // Interpolation as the console container's PSV0 declares it, falling back
     // to DXC's defaults when no PSV0 is present; pixel inputs that are read
