@@ -1,0 +1,3 @@
+# The shader cache's translation manifest (larp-shader emit::key). Written by the check tool
+# (cargo test -p larp-gpu --release --lib shader_manifest::translation_manifest -- --ignored --nocapture),
+# never by hand: an edit makes the cache key on the sources again.
