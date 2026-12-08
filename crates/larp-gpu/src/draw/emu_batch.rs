@@ -299,7 +299,10 @@ impl State {
         let groups = crate::mesh_emu::record_groups(e.group_stride);
         let region = (u64::from(groups) * u64::from(e.group_stride.max(1))).next_multiple_of(ALIGN);
         let bytes = if groups == 0 { u64::MAX } else { region.saturating_mul(u64::from(max)) };
-        if !self.emu_room(list, max as usize, bytes) {
+        // More than one record, or a count: one counted pass and one draw for them
+        // all (`State::execute_emulated_mesh`), not a batch entry a record the
+        // title's maximum allows.
+        if max > 1 || counter.is_some() || !self.emu_room(list, max as usize, bytes) {
             return self.emu_unbatched(list, |s| {
                 s.execute_emulated_mesh(list, (stride, max), (args, arguments, len), counter)
             });
