@@ -6404,6 +6404,44 @@ fn device_barycentrics(device: &ID3D12Device) -> bool {
     ok && options.BarycentricsSupported.as_bool()
 }
 
+/// The bytes of the output buffer emulated mesh dispatches write
+/// ([`MeshEmuBuffers`]): a dispatch with more groups than it holds runs in
+/// parts.
+pub(crate) const MESH_EMU_OUTPUT_BYTES: u64 = 32 << 20;
+
+/// The buffers emulated mesh dispatches go through (`crate::draw`, without
+/// mesh shaders on the host): the output each group writes its vertices
+/// and primitives to (`larp_shader::emit::MeshEmulation`), and the
+/// metadata whose dword 1 counts the groups placed by atomics.
+pub(crate) struct MeshEmuBuffers {
+    /// Held: the buffers live as long as the process.
+    #[allow(dead_code)]
+    output: ID3D12Resource,
+    pub(crate) output_gpu: u64,
+    #[allow(dead_code)]
+    meta: ID3D12Resource,
+    pub(crate) meta_gpu: u64,
+}
+
+/// [`MeshEmuBuffers`], made at the first emulated dispatch; None if the
+/// host could not make them.
+pub(crate) fn mesh_emu_buffers() -> Option<&'static MeshEmuBuffers> {
+    static BUFFERS: OnceLock<Option<MeshEmuBuffers>> = OnceLock::new();
+    BUFFERS
+        .get_or_init(|| {
+            let host = host()?;
+            let output = host.uav_buffer(Pool::Geometry, MESH_EMU_OUTPUT_BYTES)?;
+            let meta = host.uav_buffer(Pool::Geometry, 256)?;
+            name(&output, || "mesh emulation output".into());
+            name(&meta, || "mesh emulation metadata".into());
+            // SAFETY: live buffers.
+            let (output_gpu, meta_gpu) = unsafe { (output.GetGPUVirtualAddress(), meta.GetGPUVirtualAddress()) };
+            tracing::info!(bytes = MESH_EMU_OUTPUT_BYTES, "mesh emulation: output buffer made");
+            Some(MeshEmuBuffers { output, output_gpu, meta, meta_gpu })
+        })
+        .as_ref()
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.

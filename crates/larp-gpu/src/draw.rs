@@ -3028,6 +3028,14 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_as(list, p, compute, compute)
+    }
+
+    /// [`State::bind`], reading the title's state of one bind point
+    /// (`src`: compute's, else graphics') and binding on the host's other
+    /// (`compute`): an emulated mesh program runs as a compute shader on
+    /// what the title bound for its draw (`crate::pipeline::host::EmulatedMesh`).
+    pub(crate) fn bind_as(&mut self, list: &HostList, p: &HostPipeline, src: bool, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
@@ -3042,7 +3050,7 @@ impl State {
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
-        self.watch_picks(p, compute);
+        self.watch_picks(p, src);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -3120,7 +3128,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                match self.table_lists(list, t, plan, compute, &mut made) {
+                match self.table_lists(list, t, plan, src, &mut made) {
                     Some(view) => Some(view),
                     None => {
                         made.clear();
@@ -3133,7 +3141,7 @@ impl State {
                 if !plan.table_used.is_empty() {
                     crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_NONE, 1);
                 }
-                self.sampler_tables(list, &plan.table_used, compute);
+                self.sampler_tables(list, &plan.table_used, src);
                 None
             };
             #[cfg(feature = "diagnostics")]
@@ -3155,7 +3163,7 @@ impl State {
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
                 let writes = writes && t.stores_by_address;
-                let Some(ready) = self.memory_ready(list, compute, writes) else {
+                let Some(ready) = self.memory_ready(list, src, writes) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
                 };
@@ -3169,7 +3177,7 @@ impl State {
                 values.resize(dwords as usize, 0);
                 for u in &t.host.user_data {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
-                        let roots = if compute { &self.compute } else { &self.graphics };
+                        let roots = if src { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
                             self.memo.find(a, 1, Asker::ViewBias)
                         });
@@ -3177,7 +3185,7 @@ impl State {
                     }
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                            self.host_word(src, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
                     let listed = made
@@ -3185,7 +3193,7 @@ impl State {
                         .find(|m| m.0 == u.slot && u.root == RootType::Table);
                     values[u.index as usize] = match listed {
                         Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
+                        None => self.user_value(src, u.slot, u.root, u.dword),
                     };
                 }
                 // SAFETY: an open list; `values` covers the parameter.
@@ -3211,7 +3219,7 @@ impl State {
                         // query traces (`crate::rt`).
                         let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
                         let title = plan.structure_user[k as usize]
-                            .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
+                            .and_then(|(slot, dword)| self.structure_view_address(src, slot, dword));
                         let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
                             return false;
                         };
@@ -3253,7 +3261,7 @@ impl State {
                         }
                         continue;
                     }
-                    let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
+                    let Some(&Root::View(address, size)) = self.roots_ref(src).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
                         // A root view left unset is undefined: zeros.
@@ -3320,7 +3328,7 @@ impl State {
                     }
                     continue;
                 }
-                let address = match self.roots_ref(compute).get(usize::from(slot)) {
+                let address = match self.roots_ref(src).get(usize::from(slot)) {
                     Some(&Root::View(address, _)) => Some(address),
                     _ => {
                         once!(slot, "root view: a shader writes through one the title did not set");
@@ -4824,6 +4832,88 @@ impl State {
         out
     }
 
+    /// A mesh dispatch of `x` groups on a host GPU without mesh shaders
+    /// (`crate::pipeline::host::EmulatedMesh`), in parts of as many groups
+    /// as the output buffer holds: per part the mesh program runs as a
+    /// compute shader on what the title bound for its draw and writes the
+    /// groups' vertices and primitives, and a draw, an instance a group,
+    /// reads them back in its vertex stage. False if it must not run.
+    fn dispatch_emulated_mesh(&mut self, list: &HostList, x: u32) -> bool {
+        if x == 0 {
+            return true;
+        }
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            return false;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        if p.compute || !p.mesh {
+            once!("draw: a mesh dispatch with another kind of pipeline is dropped");
+            return false;
+        }
+        let Some(e) = self.quad_pipeline(p).emulated.as_deref() else {
+            once!("mesh emulation: a mesh pipeline made without it is dropped");
+            return false;
+        };
+        let Some(buffers) = crate::host::mesh_emu_buffers() else {
+            once!("mesh emulation: dropped, no output buffer");
+            return false;
+        };
+        let capacity = (crate::host::MESH_EMU_OUTPUT_BYTES / u64::from(e.group_stride.max(1))).min(65_535) as u32;
+        if capacity == 0 {
+            once!("mesh emulation: dropped, a group's output is larger than the output buffer");
+            return false;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        list.note_program(|| self.program_text("mesh"));
+        let l = &list.list;
+        let mut done = 0;
+        while done < x {
+            let n = (x - done).min(capacity);
+            // The mesh program, on the title's graphics state.
+            if !self.bind_as(list, &e.compute, false, true) {
+                return false;
+            }
+            let control = [done, capacity, 0, 0];
+            // SAFETY: an open list with the compute root signature of these
+            // parameters set; the buffers live as long as the process.
+            unsafe {
+                l.SetComputeRoot32BitConstants(e.control, 4, control.as_ptr().cast(), 0);
+                l.SetComputeRootUnorderedAccessView(e.output, buffers.output_gpu);
+                l.SetComputeRootUnorderedAccessView(e.meta, buffers.meta_gpu);
+                l.Dispatch(n, 1, 1);
+            }
+            for param in [e.control, e.output, e.meta] {
+                self.sent.forget(true, param);
+            }
+            crate::barriers::record_globals(l, &[crate::barriers::MESH_EMU_WRITTEN]);
+            // The draw of what it wrote.
+            let drawn = self.prepare_for(list, false, true);
+            if drawn {
+                // SAFETY: an open list with the graphics root signature of
+                // the parameter set; the buffer lives as long as the process.
+                unsafe {
+                    l.SetGraphicsRootShaderResourceView(e.vertices, buffers.output_gpu);
+                    l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                    l.DrawInstanced(3 * e.max_primitives, n, 0, 0);
+                }
+                self.sent.forget(false, e.vertices);
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            }
+            crate::barriers::record_globals(l, &[crate::barriers::MESH_EMU_READ]);
+            if !drawn {
+                return false;
+            }
+            done += n;
+        }
+        // The title's own topology for its next draws.
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        true
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
@@ -4841,7 +4931,10 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
+        let ran = if larp_shader::emit::emulate_mesh() {
+            self.dispatch_emulated_mesh(list, x)
+        } else {
+            self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
@@ -4866,7 +4959,8 @@ impl State {
                     true
                 }
                 Err(_) => false,
-            };
+            }
+        };
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);

@@ -372,6 +372,34 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     }
 }
 
+/// Records global barriers on a host list.
+pub(crate) fn record_globals(list: &ID3D12GraphicsCommandList, globals: &[Global]) {
+    if globals.is_empty() {
+        return;
+    }
+    match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => record(&list7, globals, &[]),
+        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    }
+}
+
+/// Vertex shading on the host (`D3D12_BARRIER_SYNC_VERTEX_SHADING`).
+const SYNC_VERTEX_SHADING: u32 = 0x8;
+
+/// An emulated mesh dispatch (`crate::draw`): what its compute pass wrote
+/// to the output buffer, read by the draw's vertex stage after it.
+pub(crate) const MESH_EMU_WRITTEN: Global = Global {
+    sync: [SYNC_COMPUTE_SHADING, SYNC_VERTEX_SHADING],
+    access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+};
+
+/// The draw's reads of the output buffer done before the next compute pass
+/// writes it.
+pub(crate) const MESH_EMU_READ: Global = Global {
+    sync: [SYNC_VERTEX_SHADING, SYNC_COMPUTE_SHADING],
+    access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+};
+
 /// The barriers that take the whole of a depth texture from the common
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),

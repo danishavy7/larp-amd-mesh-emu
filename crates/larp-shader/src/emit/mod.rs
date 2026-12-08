@@ -309,7 +309,8 @@ pub struct HostShader {
 /// (`lower::MeshEmuState`), from VIctory (victory-rx580). A group's bytes in the output:
 /// `max_primitives` packed index words, `max_vertices` vertices, `max_primitives`
 /// primitives; `group_stride_bytes` in all. Binds in [`MESH_EMU_SPACE`]: the compute
-/// shader `b0` (dword 1 the groups the output holds, dword 2 flags: bit 0 places groups
+/// shader `b0` (dword 0 the first group of a part of the draw, dword 1 the groups the
+/// output holds, dword 2 flags: bit 0 places groups
 /// by an atomic count in `u1`'s dword 1), `u0` the output and `u1` the count; the vertex
 /// shader `t0` the output. Draw: `3 * max_primitives` vertices an instance, one
 /// instance a group.

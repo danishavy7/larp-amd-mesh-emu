@@ -301,8 +301,11 @@ struct MeshEmuState {
     /// placed by an atomic count).
     out_uav: V,
     meta_uav: V,
-    /// From the control CBV (`b0`): the groups the output holds (dword 1), and
-    /// flags (dword 2; bit 0: place groups by the atomic count, not their id).
+    /// From the control CBV (`b0`): the first group of this dispatch in the title's
+    /// (dword 0: a draw of more groups than the output holds goes in parts), the groups
+    /// the output holds (dword 1), and flags (dword 2; bit 0: place groups by the
+    /// atomic count, not their id).
+    group_offset: V,
     capacity: V,
     flags: V,
     /// Made in [`Lower::mesh_emu_prologue`]: the group's place is within the
@@ -3219,6 +3222,7 @@ impl<'a> Lower<'a> {
                 let entry = s.entry;
                 let cbuf_ret = s.t.cbuf_ret;
                 let ctrl = s.op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, cbuf_ret, 59, &[cbv, z]);
+                let group_offset = s.m.extract(entry, ctrl, 0);
                 let capacity = s.m.extract(entry, ctrl, 1);
                 let flags = s.m.extract(entry, ctrl, 2);
                 let f = s.m.bool(false);
@@ -3232,6 +3236,7 @@ impl<'a> Lower<'a> {
                     group_stride_bytes,
                     out_uav,
                     meta_uav,
+                    group_offset,
                     capacity,
                     flags,
                     in_bounds: f,
@@ -4322,6 +4327,11 @@ impl<'a> Lower<'a> {
             Input::MeshGroup => {
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
                     unreachable!()
+                };
+                // Emulated: the dispatch's part starts at the control CBV's group.
+                let g = match self.mesh_emu.as_ref().map(|e| e.group_offset) {
+                    Some(offset) => self.s.m.bin(self.s.entry, Bin::Add, g, offset),
+                    None => g,
                 };
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
